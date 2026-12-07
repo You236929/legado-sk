@@ -1,0 +1,313 @@
+name: My Test Build
+
+permissions:
+  contents: write  # 关键：允许读写代码、标签、分支
+
+on:
+  push:
+    paths:
+      - '**'
+      - '!**/assets/**'
+      - '!**.md'
+      - '!**/ISSUE_TEMPLATE/**'
+      - '!**/modules/web/**'
+      - '!.github/workflows/**'
+      - '.github/workflows/my-test.yml'
+  pull_request:
+    paths-ignore:
+      - '**/modules/web/**'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "发布 Release 的 Tag（留空则自动 v3.26.MMddHHc）"
+        required: false
+      pre:
+        description: "预发布 true / false（留空按测试版处理）"
+        required: false
+  repository_dispatch:
+    types: [ my-test ]
+  watch:
+    types: [ started ]
+
+
+# run one workflow
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true  # true false
+
+
+jobs:
+
+  prepare:
+    runs-on: ubuntu-latest
+    if: ${{ !startsWith(github.event.head_commit.message, 'Merge pull request') }}
+    outputs:
+      version: ${{ steps.set-ver.outputs.version }}
+      versionL: ${{ steps.set-ver.outputs.versionL }}
+      tag: ${{ steps.set-ver.outputs.tag }}
+      pre: ${{ steps.set-ver.outputs.pre }}
+    steps:
+      - id: set-ver
+        env:
+          INPUT_TAG: ${{ inputs.tag_name }}
+          INPUT_PRE: ${{ inputs.pre }}
+        run: |
+          # 版本名按 AGENTS.md §3：3.26.MMddHH，正式版带 c 后缀；共存版共用同一版本名
+          stamp=$(date -d "8 hour" -u +%m%d%H)
+          echo "version=3.26.${stamp}c" >> "$GITHUB_OUTPUT"
+          echo "versionL=3.26.${stamp}" >> "$GITHUB_OUTPUT"
+          tag="${INPUT_TAG:-v3.26.${stamp}c}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          pre="${INPUT_PRE:-true}"
+          echo "pre=${pre}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    strategy:
+      matrix:
+        include:
+          - name: 正式版
+            task: assembleAppRelease
+            out: app/release
+            asset_suffix: ""
+          - name: 共存版
+            task: assembleAppSk2
+            out: app/sk2
+            asset_suffix: "_sk2-coexist"
+      fail-fast: false
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      VERSIONL: ${{ needs.prepare.outputs.versionL }}
+      ABI: arm64-v8a
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # 需要完整历史才能 merge 其他分支
+
+      # ============ 合并其他所有分支（失败跳过，不中断；.github / docs / *.md 一律保留当前分支） ============
+      # 任务参考 PureLive-V5 的 my-test-build.yml：把所有远端分支合进当前构建，
+      # 冲突只发生在保留路径时取当前分支版本，其他冲突整条分支视为失败并跳过。
+      - name: 合并其他所有分支
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          SUMMARY_FILE="${RUNNER_TEMP:-/tmp}/merge-summary.txt"
+          git config --global user.name "${{ github.repository_owner }}"
+          git config --global user.email "${{ github.repository_owner }}@users.noreply.github.com"
+          CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+          echo "当前分支: $CURRENT_BRANCH"
+
+          BRANCHES=$(git branch -r \
+            | sed 's/^[[:space:]]*//' \
+            | grep -v '\->' \
+            | grep -v "^origin/${CURRENT_BRANCH}$" \
+            | sed 's|^origin/||' \
+            | sort -u)
+
+          # 备份/清理分支（RM- DEL- DELETE- REMOVE- 开头）与 fix- 临时分支不参与合并
+          IGNORED=$(printf '%s\n' "$BRANCHES" | grep -Ei '^(rm-|del-|delete-|remove-)' || true)
+          BRANCHES=$(printf '%s\n' "$BRANCHES" | grep -Eiv '^(rm-|del-|delete-|remove-)' | sed '/^$/d')
+
+          echo "候选分支（已排除当前分支与备份分支）:"
+          printf '%s\n' $BRANCHES | sed 's/^/   - /'
+
+          FAILED=()
+          SUCCESS=()
+          SKIPPED=()
+          declare -A NOTES=()
+
+          # 分叉点之后最早的、非 ci 提交标题，作为该分支的说明
+          branch_note() {
+            local b="$1" base
+            base=$(git merge-base HEAD "origin/${b}" 2>/dev/null || true)
+            [ -z "$base" ] && { printf ''; return; }
+            git log --reverse --format='%s' "${base}..origin/${b}" 2>/dev/null \
+              | grep -viE '^ci([:( ]|$)|^\[ci\]|^revert "?ci' | head -1 || true
+          }
+
+          if [ -z "$BRANCHES" ]; then
+            echo "⚠️ 未发现其他远端分支，跳过"
+            exit 0
+          fi
+
+          # 合并时这些路径保留当前分支的版本：工作流、文档、本地工具目录、
+          # 编译产物收集目录、任意层级的测试代码与 *.md
+          EXCLUDED_RE='^(.github|docs|\.monkeycode|release)/'
+          TEST_RE='(^|/)test/'
+          MD_RE='\.md$'
+          KEPT_RE="${EXCLUDED_RE}|${TEST_RE}|${MD_RE}"
+
+          for BRANCH in $BRANCHES; do
+            echo "=============================================="
+            echo "尝试合并分支: $BRANCH"
+            NOTES["$BRANCH"]=$(branch_note "$BRANCH")
+            [ -n "${NOTES[$BRANCH]}" ] && echo "   说明: ${NOTES[$BRANCH]}"
+
+            if ! git merge --no-ff --no-commit -m "chore: merge origin/${BRANCH} into ${CURRENT_BRANCH}" "origin/${BRANCH}"; then
+              CONFLICTS=$(git diff --name-only --diff-filter=U)
+              if [ -z "$CONFLICTS" ]; then
+                echo "❌ 合并失败: $BRANCH"
+                FAILED+=("$BRANCH")
+                git merge --abort 2>/dev/null || true
+                git reset --hard HEAD 2>/dev/null || true
+                continue
+              fi
+              OTHER_CONFLICTS=$(echo "$CONFLICTS" | grep -vE "$KEPT_RE" || true)
+              if [ -n "$OTHER_CONFLICTS" ]; then
+                echo "❌ 合并冲突（保留路径之外）: $BRANCH"
+                echo "$OTHER_CONFLICTS"
+                FAILED+=("$BRANCH")
+                git merge --abort 2>/dev/null || true
+                git reset --hard HEAD 2>/dev/null || true
+                continue
+              fi
+              echo "⚠️ 冲突只在保留路径，取当前分支版本"
+              while IFS= read -r KEPT_FILE; do
+                if git checkout --ours -- "$KEPT_FILE" 2>/dev/null; then
+                  git add -- "$KEPT_FILE" 2>/dev/null || true
+                else
+                  git rm -q -f -- "$KEPT_FILE" 2>/dev/null || true
+                fi
+              done <<< "$CONFLICTS"
+            fi
+
+            # 合并带来的保留路径改动一律回退到当前分支版本
+            KEPT_FILES=$(git diff --cached --name-only | grep -E "$KEPT_RE" || true)
+            if [ -n "$KEPT_FILES" ]; then
+              while IFS= read -r KEPT_FILE; do
+                git restore --source=HEAD --staged --worktree -- "$KEPT_FILE" 2>/dev/null \
+                  || git checkout HEAD -- "$KEPT_FILE" 2>/dev/null || true
+              done <<< "$KEPT_FILES"
+            fi
+
+            if git diff --cached --quiet; then
+              echo "ℹ️ 除保留路径外无变化，跳过提交: $BRANCH"
+              SKIPPED+=("$BRANCH")
+              git merge --abort 2>/dev/null || true
+              git reset --hard HEAD 2>/dev/null || true
+              continue
+            fi
+
+            if git commit --no-edit >/dev/null; then
+              echo "✅ 合并成功（已排除 .github/docs/release/test/*.md）: $BRANCH"
+              SUCCESS+=("$BRANCH")
+            else
+              echo "❌ 提交失败: $BRANCH"
+              FAILED+=("$BRANCH")
+              git reset --hard HEAD 2>/dev/null || true
+            fi
+          done
+
+          echo "=============================================="
+          {
+            echo "## 合并分支结果"
+            [ ${#SUCCESS[@]} -gt 0 ] && { echo "✅ 成功:"; for b in "${SUCCESS[@]}"; do echo "- $b ${NOTES[$b]:-}"; done; }
+            [ ${#FAILED[@]} -gt 0 ] && { echo "❌ 失败:"; for b in "${FAILED[@]}"; do echo "- $b ${NOTES[$b]:-}"; done; }
+            [ ${#SKIPPED[@]} -gt 0 ] && { echo "ℹ️ 无实质变更:"; for b in "${SKIPPED[@]}"; do echo "- $b"; done; }
+            [ -n "$IGNORED" ] && { echo "ℹ️ 按命名规则忽略:"; echo "$IGNORED" | sed 's/^/- /'; }
+          } | tee "$SUMMARY_FILE" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          cache-read-only: false
+
+      - name: Build With Gradle
+        run: |
+          echo "开始 ${{ matrix.name }} 构建（${{ matrix.task }}，abi=${{ env.ABI }}）"
+          chmod +x gradlew
+          ./gradlew ":app:${{ matrix.task }}" \
+            -Pabi=${{ env.ABI }} \
+            -PVERSION_NAME=${{ env.VERSION }} \
+            --build-cache --parallel --daemon --warning-mode summary \
+            -x test -x lint
+
+      - name: 收集并重命名 APK
+        run: |
+          set -euo pipefail
+          src_dir="$GITHUB_WORKSPACE/app/build/outputs/apk/${{ matrix.out }}"
+          ls -l "$src_dir" || true
+          src=$(find "$src_dir" -maxdepth 1 -name '*.apk' | head -1)
+          [ -n "$src" ] || { echo "Build production not found! Check gradle logs."; exit 1; }
+          base=$(basename "$src")   # legado_sk_<versionName>_<versionCode>.apk
+          # versionCode 必须从产物名解析（AGENTS.md §3），保证与 Gradle 实际编出的包一致
+          code=$(echo "$base" | sed -nE 's/.*_([0-9]+)\.apk$/\1/p')
+          [ -n "$code" ] || { echo "无法从 $base 解析 versionCode"; exit 1; }
+          mkdir -p "$GITHUB_WORKSPACE/apk"
+          out="legado_sk_${VERSIONL}_${code}_${ABI}${{ matrix.asset_suffix }}.apk"
+          cp "$src" "$GITHUB_WORKSPACE/apk/$out"
+          echo "产物: $out ($(du -h "$GITHUB_WORKSPACE/apk/$out" | cut -f1))"
+          echo "versionCode=$code" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 校验签名与包名（best effort）
+        continue-on-error: true
+        run: |
+          apk=$(ls "$GITHUB_WORKSPACE"/apk/*.apk | head -1)
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1 || true)
+          if [ -n "$bt" ]; then
+            "$bt/apksigner" verify --print-certs "$apk" | head -5
+            "$bt/aapt2" dump badging "$apk" 2>/dev/null | grep -E "^package|versionName" || true
+          else
+            echo "未找到 build-tools，跳过校验"
+          fi
+
+      - name: Upload App To Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: legado.${{ matrix.task }}
+          if-no-files-found: error
+          path: ${{ github.workspace }}/apk/*.apk
+
+  publish:
+    needs: [ prepare, build ]
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: apk/
+
+      - name: 整理产物
+        working-directory: apk/
+        run: |
+          set -euo pipefail
+          for d in */; do mv "$d"/*.apk . 2>/dev/null || true; rmdir "$d" 2>/dev/null || true; done
+          ls -lh *.apk
+          # 正式版与共存版必须同时存在（AGENTS.md §3）
+          test -n "$(ls legado_sk_*_arm64-v8a.apk 2>/dev/null)" || { echo "缺少正式版 APK"; exit 1; }
+          test -n "$(ls legado_sk_*_sk2-coexist.apk 2>/dev/null)" || { echo "缺少共存版 APK"; exit 1; }
+
+      - name: Publish Pre-Release
+        uses: ncipollo/release-action@v1
+        with:
+          name: "阅读SK ${{ needs.prepare.outputs.versionL }}"
+          tag: ${{ needs.prepare.outputs.tag }}
+          body: |
+            测试构建（${{ needs.prepare.outputs.versionL }}，版本名 ${{ needs.prepare.outputs.version }}）。
+
+            - 正式版：`io.legado.app.c`，可覆盖升级已安装的正式版；与阅读C 签名不同，不能互覆。
+            - 共存版：`io.legado.app.sk2`，可与正式版、阅读C 三者并存，数据独立不共享。
+            - 两者同一把 SDK debug 签名，仅包名不同，**不能互相覆盖安装**。
+            - 升级前请备份数据。
+          prerelease: ${{ needs.prepare.outputs.pre }}
+          artifacts: ${{ github.workspace }}/apk/*.apk
+          allowUpdates: true
+          removeArtifacts: true
+
+      - name: Delete workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          retain_days: 1
+          keep_minimum_runs: 2
